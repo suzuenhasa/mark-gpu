@@ -1,0 +1,8 @@
+{
+  "n_animals": 50000, "n_models": 512, "n_states": 3, "n_occasions": 12, "total_hmms_M": 25.60,
+  "gpu_sec": 0.60104, "hmms_per_sec_M": 42.59,
+  "cpu_1t_est_sec": 17.717, "speedup_vs_1t_cpp": 29.5,
+  "cpu_8t_est_sec": 4.026, "speedup_vs_8t_cpp": 6.7,
+  "fp64_max_rel_err": 1.453e-14, "best_model_idx": 0,
+  "dipper_validation": {"phi_normal": 0.5300, "phi_flood": 0.4305, "p_recap": 0.8900, "delta_AIC": 1.99}
+}

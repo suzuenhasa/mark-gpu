@@ -1,0 +1,6 @@
+*.bin
+mark_gpu
+mark-gpu
+data/
+__pycache__/
+*.pyc
