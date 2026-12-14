@@ -26,16 +26,17 @@ Evaluated **13,125 CJS models** across normal vs. 1982–83 flood years on GPU:
 
 ### 2. Large-Scale Multi-State Conservation Benchmark (`50,000` Tagged Animals × `3` States × `12` Years × `512` Models)
 
-| Metric | `mark-gpu` (RTX 2070, FP64) | Compiled C++17 `-O3` CPU Oracle |
-| :--- | ---: | ---: |
-| **Workload** | **25.60 Million** full 3-state Multi-State HMM evaluations | Exact same FP64 forward algorithm |
-| **Runtime & Throughput** | **`0.601 s`** (**`42.6M` animal-HMMs/s**) | `17.72 s` (1T = **`29.5×`**) / `4.03 s` (8T OMP = **`6.7×`**) |
-| **Numerical Parity** | **`max_rel_err = 1.45e-14`** (14-digit exact FP64!) | Blind MLE recovered exact true model (`idx = 0`) |
+| Metric | `mark-gpu` (FP64) | `mark-gpu --precision hilo` *(0 `.f64` ops!)* | Compiled C++17 `-O3` CPU Oracle |
+| :--- | ---: | ---: | ---: |
+| **Workload** | **25.60 Million** 3-state Multi-State HMMs | Exact same forward algorithm in Double-Single | Exact same FP64 forward algorithm |
+| **Runtime & Throughput** | `0.593 s` (`43.2M` HMMs/s) | **`0.166 s`** (**`154.4M` HMMs/s — `3.58×` vs FP64!**) | `16.58 s` (1T = **`100.0×`**) / `4.24 s` (8T = **`25.6×`**) |
+| **Numerical Parity** | `max_rel_err = 1.45e-14` | **`max_rel_err = 1.35e-14`** *(14-digit exact!)* | Blind MLE recovered exact true model (`idx = 0`) |
 
 ## Build & Run
 ```bash
 make ARCH=sm_75
-./mark_gpu 50000 512 mark_gpu_bench.json
+./mark_gpu 50000 512 mark_gpu_bench.json                  # Default IEEE-754 FP64
+./mark_gpu 50000 512 mark_gpu_bench.json --precision hilo # FP32 Hi-Lo Double-Single (~3.6x faster on RTX, 1.35e-14 parity!)
 ```
 
 ## License

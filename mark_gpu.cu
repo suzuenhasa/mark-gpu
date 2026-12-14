@@ -37,6 +37,99 @@ __host__ __device__ static inline double sigmoid(double x) {
     return 1.0 / (1.0 + exp(-x));
 }
 
+// ============================================================================
+// Pure FP32 Hi-Lo (Double-Single, ~48-bit significand, ZERO .f64 PTX ops!)
+// ============================================================================
+struct ds { float hi; float lo; };
+
+__device__ __forceinline__ ds quick_two_sum(float a, float b) {
+    float s = __fadd_rn(a, b);
+    return { s, __fsub_rn(b, __fsub_rn(s, a)) };
+}
+__device__ __forceinline__ ds two_sum(float a, float b) {
+    float s  = __fadd_rn(a, b);
+    float bb = __fsub_rn(s, a);
+    return { s, __fadd_rn(__fsub_rn(a, __fsub_rn(s, bb)), __fsub_rn(b, bb)) };
+}
+__device__ __forceinline__ ds two_prod(float a, float b) {
+    float p = __fmul_rn(a, b);
+    return { p, __fmaf_rn(a, b, -p) };
+}
+__device__ __forceinline__ ds ds_add(ds a, ds b) {
+    ds s = two_sum(a.hi, b.hi);
+    return quick_two_sum(s.hi, __fadd_rn(s.lo, __fadd_rn(a.lo, b.lo)));
+}
+__device__ __forceinline__ ds ds_sub(ds a, ds b) { return ds_add(a, {-b.hi, -b.lo}); }
+__device__ __forceinline__ ds ds_add_f(ds a, float b) {
+    ds s = two_sum(a.hi, b);
+    return quick_two_sum(s.hi, __fadd_rn(s.lo, a.lo));
+}
+__device__ __forceinline__ ds ds_mul(ds a, ds b) {
+    ds p = two_prod(a.hi, b.hi);
+    return quick_two_sum(p.hi, __fadd_rn(p.lo, __fmaf_rn(a.hi, b.lo, __fmul_rn(a.lo, b.hi))));
+}
+__device__ __forceinline__ ds ds_mul_f(ds a, float b) {
+    ds p = two_prod(a.hi, b);
+    return quick_two_sum(p.hi, __fmaf_rn(a.lo, b, p.lo));
+}
+__device__ __forceinline__ ds ds_div(ds a, ds b) {
+    float q1 = __fdiv_rn(a.hi, b.hi);
+    ds r = ds_sub(a, ds_mul_f(b, q1));
+    return quick_two_sum(q1, __fdiv_rn(r.hi, b.hi));
+}
+__device__ __forceinline__ ds ds_exp(ds x) {
+    if (x.hi < -80.0f) return {0.0f, 0.0f};
+    constexpr float INV_LN2 =  1.442695022f;
+    constexpr float LN2_HI  =  6.931471825e-01f;
+    constexpr float LN2_LO  = -1.904654212e-09f;
+    float kf = rintf(__fmul_rn(x.hi, INV_LN2));
+    int k = (int)kf;
+    ds r = ds_sub(x, ds_mul_f({LN2_HI, LN2_LO}, kf));
+    float rf = r.hi;
+    float tail = 2.0876757e-9f;
+    tail = __fmaf_rn(tail, rf, 2.5052108e-8f);
+    tail = __fmaf_rn(tail, rf, 2.7557319e-7f);
+    tail = __fmaf_rn(tail, rf, 2.7557319e-6f);
+    tail = __fmaf_rn(tail, rf, 2.4801587e-5f);
+    tail = __fmaf_rn(tail, rf, 1.9841270e-4f);
+    ds p = ds_add_f({1.388888923e-03f, -3.363109444e-11f}, __fmul_rn(rf, tail));
+    p = ds_add({8.333333768e-03f, -4.346172033e-10f}, ds_mul(r, p));
+    p = ds_add({4.166666791e-02f, -1.241763470e-09f}, ds_mul(r, p));
+    p = ds_add({1.666666716e-01f, -4.967053879e-09f}, ds_mul(r, p));
+    p = ds_add({5.000000000e-01f,  0.000000000e+00f}, ds_mul(r, p));
+    p = ds_add_f(ds_mul(r, p), 1.0f);
+    ds ex = ds_add_f(ds_mul(r, p), 1.0f);
+    float sc = __int_as_float((k + 127) << 23);
+    return { __fmul_rn(ex.hi, sc), __fmul_rn(ex.lo, sc) };
+}
+__device__ __forceinline__ ds ds_log(ds a) {
+    // 1 Newton step + quadratic correction from logf(a.hi) -> ~47-bit accuracy (~1e-14)!
+    float y0 = logf(a.hi);
+    ds e = ds_add_f(ds_mul(a, ds_exp({-y0, 0.0f})), -1.0f);
+    ds corr = ds_add_f(e, __fmul_rn(-0.5f, __fmul_rn(e.hi, e.hi)));
+    return ds_add_f(corr, y0);
+}
+__device__ __forceinline__ ds ds_sigmoid(ds x) {
+    ds ex = ds_exp({-x.hi, -x.lo});
+    return ds_div({1.0f, 0.0f}, ds_add_f(ex, 1.0f));
+}
+static inline float2 to_f2(double v) {
+    float hi = (float)v;
+    float lo = (float)(v - (double)hi);
+    return make_float2(hi, lo);
+}
+
+struct MarkModelParamsDS {
+    int32_t S;
+    int32_t T;
+    float2 b_phi0[MAX_S];
+    float2 b_phi_cov;
+    float2 b_phi_env;
+    float2 b_p0[MAX_S];
+    float2 b_p_cov;
+    float2 psi[MAX_S][MAX_S];
+};
+
 // Model parameter vector for an S-state Multi-State HMM (or CJS when S=1) with individual covariate x_i
 // and time-varying environmental covariate env_t (e.g. flood year / ocean warming index):
 //   logit(phi_s(i,t)) = b_phi0[s] + b_phi_cov * x_i + b_phi_env * env_t
@@ -156,6 +249,112 @@ __global__ void mark_eval_models_kernel(
     if (tid == 0) out_ll[mid] = sm[0];
 }
 
+// Pure FP32 Hi-Lo Multi-State HMM Kernel (ZERO .f64 PTX instructions!)
+__device__ __forceinline__ ds animal_hmm_loglik_ds(
+    const uint8_t* hist, int first_cap, ds ind_cov,
+    const float2* env_t, const MarkModelParamsDS& mp)
+{
+    int S = mp.S, T = mp.T;
+    if (first_cap < 0 || first_cap >= T - 1) return {0.0f, 0.0f};
+    ds alpha[MAX_S + 1];
+    for (int s = 0; s <= S; ++s) alpha[s] = {0.0f, 0.0f};
+    int init_s = (int)hist[first_cap] - 1;
+    if (init_s < 0 || init_s >= S) return {0.0f, 0.0f};
+    alpha[init_s] = {1.0f, 0.0f};
+
+    ds bpc = {mp.b_phi_cov.x, mp.b_phi_cov.y};
+    ds bpe = {mp.b_phi_env.x, mp.b_phi_env.y};
+    ds bdc = {mp.b_p_cov.x,   mp.b_p_cov.y};
+    ds phi_cov_term = ds_mul(bpc, ind_cov);
+    ds p_cov_term   = ds_mul(bdc, ind_cov);
+
+    ds loglik = {0.0f, 0.0f};
+    for (int t = first_cap; t < T - 1; ++t) {
+        ds env_term = ds_mul(bpe, {env_t[t].x, env_t[t].y});
+        ds phi_base = ds_add(phi_cov_term, env_term);
+        ds phi[MAX_S];
+        for (int s = 0; s < S; ++s) {
+            phi[s] = ds_sigmoid(ds_add({mp.b_phi0[s].x, mp.b_phi0[s].y}, phi_base));
+        }
+        ds pred[MAX_S + 1];
+        ds dead_in = alpha[S];
+        for (int sp = 0; sp < S; ++sp) pred[sp] = {0.0f, 0.0f};
+        for (int s = 0; s < S; ++s) {
+            ds a_surv = ds_mul(alpha[s], phi[s]);
+            dead_in = ds_add(dead_in, ds_mul(alpha[s], ds_sub({1.0f, 0.0f}, phi[s])));
+            for (int sp = 0; sp < S; ++sp) {
+                pred[sp] = ds_add(pred[sp], ds_mul(a_surv, {mp.psi[s][sp].x, mp.psi[s][sp].y}));
+            }
+        }
+        pred[S] = dead_in;
+
+        uint8_t obs = hist[t + 1];
+        ds sum_a = {0.0f, 0.0f};
+        if (obs > 0) {
+            int os = (int)obs - 1;
+            ds p_det = ds_sigmoid(ds_add({mp.b_p0[os].x, mp.b_p0[os].y}, p_cov_term));
+            for (int sp = 0; sp <= S; ++sp) alpha[sp] = {0.0f, 0.0f};
+            alpha[os] = ds_mul(pred[os], p_det);
+            sum_a = alpha[os];
+        } else {
+            for (int sp = 0; sp < S; ++sp) {
+                ds p_det = ds_sigmoid(ds_add({mp.b_p0[sp].x, mp.b_p0[sp].y}, p_cov_term));
+                alpha[sp] = ds_mul(pred[sp], ds_sub({1.0f, 0.0f}, p_det));
+                sum_a = ds_add(sum_a, alpha[sp]);
+            }
+            alpha[S] = pred[S];
+            sum_a = ds_add(sum_a, alpha[S]);
+        }
+        if (sum_a.hi <= 1e-35f) return {-1e10f, 0.0f};
+        loglik = ds_add(loglik, ds_log(sum_a));
+        ds inv = ds_div({1.0f, 0.0f}, sum_a);
+        for (int sp = 0; sp <= S; ++sp) alpha[sp] = ds_mul(alpha[sp], inv);
+    }
+    return loglik;
+}
+
+__global__ void mark_eval_models_hilo_kernel(
+    const uint8_t*           __restrict__ hists,
+    const int32_t*           __restrict__ first_cap,
+    const float2*            __restrict__ ind_cov,
+    const float2*            __restrict__ weights,
+    const float2*            __restrict__ env_t,
+    const MarkModelParamsDS* __restrict__ models,
+    float2*                  __restrict__ out_ll,
+    int N, int M_models)
+{
+    int mid = blockIdx.x;
+    if (mid >= M_models) return;
+    __shared__ MarkModelParamsDS s_mp;
+    __shared__ float2 s_env[MAX_T];
+    if (threadIdx.x == 0) s_mp = models[mid];
+    if (threadIdx.x < MAX_T) s_env[threadIdx.x] = env_t[threadIdx.x];
+    __syncthreads();
+
+    ds loc = {0.0f, 0.0f};
+    for (int i = threadIdx.x; i < N; i += blockDim.x) {
+        float2 w = weights[i];
+        if (w.x > 0.0f) {
+            float2 c = ind_cov[i];
+            ds ll = animal_hmm_loglik_ds(hists + (size_t)i * MAX_T, first_cap[i], {c.x, c.y}, s_env, s_mp);
+            loc = ds_add(loc, ds_mul({w.x, w.y}, ll));
+        }
+    }
+    __shared__ float2 sm[256];
+    int tid = threadIdx.x;
+    sm[tid] = make_float2(loc.hi, loc.lo);
+    __syncthreads();
+    for (int s = blockDim.x >> 1; s > 0; s >>= 1) {
+        if (tid < s) {
+            ds a = {sm[tid].x, sm[tid].y}, b = {sm[tid + s].x, sm[tid + s].y};
+            ds c = ds_add(a, b);
+            sm[tid] = make_float2(c.hi, c.lo);
+        }
+        __syncthreads();
+    }
+    if (tid == 0) out_ll[mid] = sm[0];
+}
+
 // Exact Lebreton et al. (1992) European Dipper (Cinclus cinclus) Benchmark (294 banded birds, 7 years 1981-1987,
 // Flood years = 1982 & 1983 -> transitions t=1,2!) — exact Program MARK textbook validation!
 static void run_dipper_validation(double& out_phi_norm, double& out_phi_flood, double& out_p, double& out_dAIC) {
@@ -244,9 +443,23 @@ static void run_dipper_validation(double& out_phi_norm, double& out_phi_flood, d
 }
 
 int main(int argc, char** argv) {
-    int N_animals = (argc >= 2) ? atoi(argv[1]) : 50000;
-    int M_models  = (argc >= 3) ? atoi(argv[2]) : 512;
-    const char* out_json = (argc >= 4) ? argv[3] : "mark_gpu_bench.json";
+    int N_animals = 50000, M_models = 512;
+    const char* out_json = "mark_gpu_bench.json";
+    bool use_hilo = false;
+    int pos_arg = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--precision") == 0 && i + 1 < argc) {
+            ++i;
+            if (strcmp(argv[i], "hilo") == 0) use_hilo = true;
+            else if (strcmp(argv[i], "fp64") == 0) use_hilo = false;
+            else { fprintf(stderr, "Unknown precision '%s' (use fp64 or hilo)\n", argv[i]); return 1; }
+        } else {
+            if (pos_arg == 0) N_animals = atoi(argv[i]);
+            else if (pos_arg == 1) M_models = atoi(argv[i]);
+            else if (pos_arg == 2) out_json = argv[i];
+            pos_arg++;
+        }
+    }
 
     // 1. Textbook Lebreton et al. (1992) European Dipper Validation
     double dip_pn, dip_pf, dip_p, dip_daic;
@@ -318,19 +531,59 @@ int main(int argc, char** argv) {
     CHECK_CUDA(cudaMemcpy(d_e, env, MAX_T * 8, cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemcpy(d_m, models.data(), (size_t)M_models * sizeof(MarkModelParams), cudaMemcpyHostToDevice));
 
-    // Warmup
-    mark_eval_models_kernel<<<M_models, 256>>>(d_h, d_f, d_c, d_w, d_e, d_m, d_ll, N_animals, M_models);
-    CHECK_CUDA(cudaDeviceSynchronize());
-
-    auto tg0 = std::chrono::high_resolution_clock::now();
-    mark_eval_models_kernel<<<M_models, 256>>>(d_h, d_f, d_c, d_w, d_e, d_m, d_ll, N_animals, M_models);
-    CHECK_CUDA(cudaGetLastError());
-    CHECK_CUDA(cudaDeviceSynchronize());
-    auto tg1 = std::chrono::high_resolution_clock::now();
-    double gpu_sec = std::chrono::duration<double>(tg1 - tg0).count();
-
     std::vector<double> h_ll(M_models);
-    CHECK_CUDA(cudaMemcpy(h_ll.data(), d_ll, (size_t)M_models * 8, cudaMemcpyDeviceToHost));
+    double gpu_sec = 0.0;
+    if (use_hilo) {
+        std::vector<float2> cov2(N_animals), wts2(N_animals), env2(MAX_T);
+        for (int i = 0; i < N_animals; ++i) { cov2[i] = to_f2(cov[i]); wts2[i] = to_f2(wts[i]); }
+        for (int t = 0; t < MAX_T; ++t) env2[t] = to_f2(env[t]);
+        std::vector<MarkModelParamsDS> models2(M_models);
+        for (int m = 0; m < M_models; ++m) {
+            models2[m].S = models[m].S; models2[m].T = models[m].T;
+            models2[m].b_phi_cov = to_f2(models[m].b_phi_cov);
+            models2[m].b_phi_env = to_f2(models[m].b_phi_env);
+            models2[m].b_p_cov   = to_f2(models[m].b_p_cov);
+            for (int s = 0; s < MAX_S; ++s) {
+                models2[m].b_phi0[s] = to_f2(models[m].b_phi0[s]);
+                models2[m].b_p0[s]   = to_f2(models[m].b_p0[s]);
+                for (int sp = 0; sp < MAX_S; ++sp) models2[m].psi[s][sp] = to_f2(models[m].psi[s][sp]);
+            }
+        }
+        float2 *d_c2 = nullptr, *d_w2 = nullptr, *d_e2 = nullptr, *d_ll2 = nullptr;
+        MarkModelParamsDS* d_m2 = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_c2, (size_t)N_animals * 8));
+        CHECK_CUDA(cudaMalloc(&d_w2, (size_t)N_animals * 8));
+        CHECK_CUDA(cudaMalloc(&d_e2, MAX_T * 8));
+        CHECK_CUDA(cudaMalloc(&d_m2, (size_t)M_models * sizeof(MarkModelParamsDS)));
+        CHECK_CUDA(cudaMalloc(&d_ll2, (size_t)M_models * 8));
+        CHECK_CUDA(cudaMemcpy(d_c2, cov2.data(), (size_t)N_animals * 8, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_w2, wts2.data(), (size_t)N_animals * 8, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_e2, env2.data(), MAX_T * 8, cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_m2, models2.data(), (size_t)M_models * sizeof(MarkModelParamsDS), cudaMemcpyHostToDevice));
+
+        mark_eval_models_hilo_kernel<<<M_models, 256>>>(d_h, d_f, d_c2, d_w2, d_e2, d_m2, d_ll2, N_animals, M_models);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        auto tg0 = std::chrono::high_resolution_clock::now();
+        mark_eval_models_hilo_kernel<<<M_models, 256>>>(d_h, d_f, d_c2, d_w2, d_e2, d_m2, d_ll2, N_animals, M_models);
+        CHECK_CUDA(cudaGetLastError());
+        CHECK_CUDA(cudaDeviceSynchronize());
+        gpu_sec = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - tg0).count();
+
+        std::vector<float2> ll2(M_models);
+        CHECK_CUDA(cudaMemcpy(ll2.data(), d_ll2, (size_t)M_models * 8, cudaMemcpyDeviceToHost));
+        for (int m = 0; m < M_models; ++m) h_ll[m] = (double)ll2[m].x + (double)ll2[m].y;
+        cudaFree(d_c2); cudaFree(d_w2); cudaFree(d_e2); cudaFree(d_m2); cudaFree(d_ll2);
+    } else {
+        // Warmup
+        mark_eval_models_kernel<<<M_models, 256>>>(d_h, d_f, d_c, d_w, d_e, d_m, d_ll, N_animals, M_models);
+        CHECK_CUDA(cudaDeviceSynchronize());
+        auto tg0 = std::chrono::high_resolution_clock::now();
+        mark_eval_models_kernel<<<M_models, 256>>>(d_h, d_f, d_c, d_w, d_e, d_m, d_ll, N_animals, M_models);
+        CHECK_CUDA(cudaGetLastError());
+        CHECK_CUDA(cudaDeviceSynchronize());
+        gpu_sec = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - tg0).count();
+        CHECK_CUDA(cudaMemcpy(h_ll.data(), d_ll, (size_t)M_models * 8, cudaMemcpyDeviceToHost));
+    }
 
     // Exact Compiled C++17 (-O3) CPU 1T & 8T Oracle Verification on first 16 models!
     int n_ver = std::min(M_models, 16);
@@ -364,8 +617,8 @@ int main(int argc, char** argv) {
     int best_m = (int)(std::max_element(h_ll.begin(), h_ll.end()) - h_ll.begin());
     double tot_evals = (double)N_animals * M_models;
 
-    printf("mark-gpu (3-State Multi-State HMM): %d tagged animals x %d models = %.2fM full HMM likelihoods\n",
-           N_animals, M_models, tot_evals / 1e6);
+    printf("mark-gpu [%s] (3-State Multi-State HMM): %d tagged animals x %d models = %.2fM full HMM likelihoods\n",
+           use_hilo ? "hilo" : "fp64", N_animals, M_models, tot_evals / 1e6);
     printf("  GPU (RTX 2070) = %.4f s (%.1fM animal-HMMs/s) | CPU 1T (-O3) est = %.2f s (%.1fx) | CPU 8T est = %.2f s (%.1fx)\n",
            gpu_sec, tot_evals / gpu_sec / 1e6, cpu1t_est, cpu1t_est / gpu_sec, cpu8t_est, cpu8t_est / gpu_sec);
     printf("  FP64 Parity vs CPU Oracle (16 models): max_rel_err = %.2e | Blind MLE recovered true model? idx=%d (phi_env=%.3f vs true -0.350, phi_cov=%.3f vs true +0.450)\n",
